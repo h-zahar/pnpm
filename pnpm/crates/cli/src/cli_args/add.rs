@@ -115,6 +115,23 @@ pub struct AddDependencyOptions {
 }
 
 impl AddDependencyOptions {
+    /// A package cannot be a peer dependency and a prod or optional
+    /// dependency at once. Like pnpm's own check, this only looks at the
+    /// command-line flags: a `savePeer: true` setting does not conflict
+    /// with `--save-prod` or `--save-optional`.
+    pub(crate) fn check_save_peer_conflicts(&self) -> Result<(), AddError> {
+        if !self.save_peer {
+            return Ok(());
+        }
+        if self.save_prod {
+            return Err(AddError::PeerCannotBeProdDep);
+        }
+        if self.save_optional {
+            return Err(AddError::PeerCannotBeOptionalDep);
+        }
+        Ok(())
+    }
+
     pub(crate) fn python_development(&self) -> miette::Result<bool> {
         if self.save_build || self.save_optional || self.save_peer {
             return Err(miette::miette!(
@@ -521,6 +538,14 @@ pub enum AddError {
         #[error(not(source))]
         selector: String,
     },
+
+    #[display("A package cannot be a peer dependency and a prod dependency at the same time")]
+    #[diagnostic(code(ERR_PNPM_CONFIG_CONFLICT_PEER_CANNOT_BE_PROD_DEP))]
+    PeerCannotBeProdDep,
+
+    #[display("A package cannot be a peer dependency and an optional dependency at the same time")]
+    #[diagnostic(code(ERR_PNPM_CONFIG_CONFLICT_PEER_CANNOT_BE_OPTIONAL_DEP))]
+    PeerCannotBeOptionalDep,
 }
 
 #[cfg(test)]

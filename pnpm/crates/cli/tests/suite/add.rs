@@ -690,6 +690,37 @@ fn should_add_peer_dependency() {
     drop((root, anchor)); // cleanup
 }
 
+/// A package cannot be a peer dependency and a prod or optional dependency
+/// at once. The add fails before it writes anything, as in pnpm.
+#[test]
+fn save_peer_conflicts_with_save_prod_and_save_optional() {
+    for (flag, code) in [
+        ("--save-prod", "ERR_PNPM_CONFIG_CONFLICT_PEER_CANNOT_BE_PROD_DEP"),
+        ("--save-optional", "ERR_PNPM_CONFIG_CONFLICT_PEER_CANNOT_BE_OPTIONAL_DEP"),
+    ] {
+        let CommandTempCwd {
+            pacquet,
+            root,
+            workspace,
+            npmrc_info,
+            ..
+        } = CommandTempCwd::init().add_mocked_registry();
+
+        let output = pacquet
+            .with_args(["add", "@pnpm.e2e/hello-world-js-bin", "--save-peer", flag])
+            .output()
+            .expect("spawn pacquet add");
+
+        let stderr = String::from_utf8(output.stderr).expect("stderr is UTF-8");
+        assert!(!output.status.success(), "{flag} with --save-peer must fail:\n{stderr}");
+        assert!(stderr.contains(code), "the error must carry pnpm's code:\n{stderr}");
+        assert!(!workspace.join("package.json").exists(), "nothing is written for {flag}");
+        assert!(!workspace.join("node_modules").exists(), "nothing is installed for {flag}");
+
+        drop((root, npmrc_info)); // cleanup
+    }
+}
+
 /// `add` saves into one dependency group, but its install must keep every
 /// group: the added package's transitive optionals must be materialized in
 /// the virtual store and recorded in the current lockfile, and the alias

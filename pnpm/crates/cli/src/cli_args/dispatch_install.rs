@@ -132,6 +132,7 @@ use std::path::{
 };
 
 pub(super) fn add<'a>(ctx: &RunCtx<'a>, mut args: AddArgs) -> miette::Result<CommandFuture<'a>> {
+    args.dependency_options.check_save_peer_conflicts()?;
     if args.target.global {
         return add_global(ctx, args);
     }

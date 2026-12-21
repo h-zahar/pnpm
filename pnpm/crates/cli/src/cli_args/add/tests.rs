@@ -454,6 +454,49 @@ fn the_dependency_group_filter_honors_the_optional_setting() {
     assert_eq!(args.included_groups(&config), [DependencyGroup::Prod, DependencyGroup::Dev]);
 }
 
+/// `--save-peer` with `--save-prod` or `--save-optional` would write the
+/// package to `peerDependencies` and to `dependencies` or
+/// `optionalDependencies` at once, so the flags conflict, as in pnpm.
+#[test]
+fn save_peer_conflicts_with_save_prod_and_save_optional() {
+    let check = |flags: &[&str]| {
+        let argv: Vec<&str> = ["pacquet", "add", "foo"]
+            .into_iter()
+            .chain(flags.iter().copied())
+            .collect();
+        add_args(&argv).dependency_options.check_save_peer_conflicts()
+    };
+    for flags in [
+        &["--save-peer", "--save-prod"][..],
+        &["-P", "--save-peer"][..],
+        &["--save-peer", "-p"][..],
+        &["--save-peer", "-P", "-D"][..],
+        &["--no-save-peer", "--save-peer", "-P"][..],
+    ] {
+        assert!(
+            matches!(check(flags), Err(AddError::PeerCannotBeProdDep)),
+            "{flags:?} must conflict",
+        );
+    }
+    for flags in [&["--save-peer", "--save-optional"][..], &["-O", "--save-peer"][..]] {
+        assert!(
+            matches!(check(flags), Err(AddError::PeerCannotBeOptionalDep)),
+            "{flags:?} must conflict",
+        );
+    }
+    for flags in [
+        &[][..],
+        &["--save-peer"][..],
+        &["--save-peer", "-D"][..],
+        &["-P"][..],
+        &["-O"][..],
+        &["--save-peer", "--no-save-peer", "-P"][..],
+        &["--no-save-peer", "-O"][..],
+    ] {
+        assert!(check(flags).is_ok(), "{flags:?} must not conflict");
+    }
+}
+
 fn parsed_allow_build(values: &[&str]) -> Vec<(String, bool)> {
     let values: Vec<String> = values
         .iter()

@@ -139,6 +139,7 @@ Add packages to `devDependencies` as [tools](../tools.md#how-a-tool-is-installed
 
 Using `--save-peer` will add one or more packages to `peerDependencies` and
 install them as dev dependencies. `--no-save-peer` overrides a `savePeer: true` setting.
+It cannot be combined with `--save-prod` or `--save-optional`.
 
 ### --save-types
 
