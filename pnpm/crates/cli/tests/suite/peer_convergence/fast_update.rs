@@ -1,0 +1,95 @@
+use crate::_utils::{
+    ManifestDeps,
+    WorkspaceFixture,
+    assert_success,
+};
+use pnpm_lockfile::Lockfile;
+
+const CONSUMER: &str = "@pnpm.e2e/has-optional-peer-also-in-deps";
+const PROVIDER: &str = "@pnpm.e2e/bravo-dep";
+
+#[test]
+fn removing_a_deduplicated_peer_dependent_restores_required_children() {
+    for auto_install in [false, true] {
+        for format in ["v9", "v13"] {
+            check_removal(auto_install, format);
+        }
+    }
+}
+
+fn check_removal(auto_install: bool, format: &str) {
+    let fixture = WorkspaceFixture::new();
+    fixture.append_workspace_yaml(&format!(
+        "autoInstallPeers: {auto_install}\nresolvePeersFromWorkspaceRoot: false\ndedupePeerDependents: true\nlockfile:\n  format: {format}\n",
+    ));
+    fixture.write_root_manifest(
+        "root",
+        ManifestDeps { prod: &[(CONSUMER, "1.0.0"), (PROVIDER, "1.0.0")], ..Default::default() },
+    );
+    fixture.project(
+        "app",
+        "app",
+        ManifestDeps { prod: &[(CONSUMER, "1.0.0")], ..Default::default() },
+    );
+    let install = || {
+        let output = fixture.command_at(&fixture.workspace, ["install"]);
+        assert_success(&output);
+    };
+    install();
+    fixture.write_root_manifest(
+        "root",
+        ManifestDeps { prod: &[(PROVIDER, "1.0.0")], ..Default::default() },
+    );
+    install();
+    let lockfile = Lockfile::load_wanted_from_dir(&fixture.workspace).unwrap().unwrap();
+    let importer = &lockfile.importers["packages/app"];
+    let alias = CONSUMER.parse().unwrap();
+    let key = importer.dependencies.as_ref().unwrap()[&alias].version.resolved_key(&alias).unwrap();
+    let snapshot = &lockfile.snapshots.as_ref().unwrap()[&key];
+    assert!(
+        snapshot.dependencies
+            .as_ref()
+            .is_some_and(|deps| deps.contains_key(&PROVIDER.parse().unwrap())),
+        "{auto_install}, {format}: {snapshot:?}",
+    );
+}
+
+#[test]
+fn conversion_resolves_peers_when_no_provider_set_matches_the_v9_hash() {
+    let fixture = WorkspaceFixture::new();
+    fixture.append_workspace_yaml("peersSuffixMaxLength: 1\n");
+    fixture.write_root_manifest(
+        "root",
+        ManifestDeps { prod: &[(CONSUMER, "1.0.0"), (PROVIDER, "1.0.0")], ..Default::default() },
+    );
+    let install = || {
+        assert_success(&fixture.command_at(
+            &fixture.workspace,
+            ["install", "--lockfile-only", "--no-frozen-lockfile"],
+        ));
+    };
+    install();
+    let path = fixture.workspace.join("pnpm-lock.yaml");
+    let original = std::fs::read_to_string(&path).unwrap();
+    let key = Lockfile::load_wanted_from_dir(&fixture.workspace)
+        .unwrap()
+        .unwrap()
+        .snapshots
+        .unwrap()
+        .into_keys()
+        .find(|key| key.name.to_string() == CONSUMER)
+        .unwrap();
+    let suffix = key.suffix.peer();
+    assert_eq!(suffix.len(), 34);
+    let unmatched = original.replace(suffix, "(00000000000000000000000000000000)");
+    assert!(unmatched != original, "the v9 lockfile must contain the peer suffix");
+    std::fs::write(&path, unmatched).unwrap();
+    fixture.append_workspace_yaml("lockfile:\n  format: v13\n");
+    install();
+    let converted = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    install();
+    let fresh = std::fs::read_to_string(&path).unwrap();
+    eprintln!("Converted v9:\n{converted}\nFresh v13:\n{fresh}");
+    assert_eq!(converted, fresh);
+}

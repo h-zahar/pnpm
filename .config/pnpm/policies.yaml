@@ -1,0 +1,107 @@
+# yaml-language-server: $schema=https://json.schemastore.org/pnpm-workspace.json
+permissions:
+  unused: warn
+  rules:
+    esbuild:
+      build: true
+    unrs-resolver:
+      build: true
+
+audit:
+  ignore:
+    - GHSA-w5hq-g745-h8pq
+    # GHSA-c6wh-w8c3-cv3g: glob drops an absolute ignore pattern when root/cwd
+    # contains braces. The lockfile has only glob 7 and 8, which lack the
+    # vulnerable code: they compile ignore matchers from the caller's patterns
+    # alone and never paste root/cwd into a glob string.
+    - GHSA-c6wh-w8c3-cv3g
+
+minimumReleaseAge: 1440 # At least a day
+
+minimumReleaseAgeExclude:
+  - '@pnpm/*'
+  - '@zkochan/*'
+  - better-path-resolve
+  - can-link
+  - can-write-to-dir
+  - cmd-extension
+  - dir-is-case-sensitive
+  - '@esbuild/*'
+  - is-subdir
+  - make-empty-dir
+  - normalize-registry-url
+  - path-absolute
+  - path-temp
+  - pnpm
+  - preferred-pm
+  - promise-share
+  - read-ini-file
+  - read-yaml-file
+  - realpath-missing
+  - rename-overwrite
+  - root-link-target
+  - safe-execa
+  - symlink-dir
+  - which-pm
+  - write-yaml-file
+
+minimumReleaseAgeExcludePrune: true
+
+overrides:
+  unused: warn
+  rules:
+    '@yarnpkg/fslib@2': '3'
+    adm-zip@<0.6.0: ^0.6.0
+    brace-expansion@<5.0.5: ^5.0.5
+    clipanion: 3.2.0-rc.6
+    cross-spawn@<7.0.5: ^7.0.5
+    diff@<8.0.3: '^8.0.3'
+    glob@>=10.3.7 <=11.0.3: '^11.1.0'
+    handlebars@>=4.0.0 <4.7.9: ^4.7.9
+    js-yaml@<3.14.2: '^3.14.2'
+    js-yaml@^4.0.0: '^4.3.2'
+    lodash@<=4.17.23: ^4.18.0
+    lodash@>=4.0.0 <=4.17.22: '^4.17.23'
+    minimatch@>=7.0.0 <7.4.7: '^7.4.7'
+    minimatch@>=9.0.0 <10.0.0: '^10.2.4'
+    # CVE-2026-84947: no undici 6 release has the fix. node-gyp 12 only uses
+    # undici's EnvHttpProxyAgent, which undici 7 keeps. undici 7 needs a global
+    # File, which .config/pnpm/patches/node-gyp@12.3.0.patch adds on Node.js 18.
+    node-gyp@12>undici: 'catalog:'
+    # node-gyp 11 shares the node-gyp 12 that is patched for tar 8.
+    '@pnpm/npm-lifecycle>node-gyp': 'catalog:'
+    request: npm:postman-request@2.88.1-postman.40
+    semver@<7.5.2: 'catalog:'
+    socks@2: 'catalog:'
+    # tar 7 has advisories that only tar 8 fixes. node-gyp is its only user
+    # that imports it, and .config/pnpm/patches/node-gyp@12.3.0.patch moves it
+    # to the tar 8 API.
+    tar@<8.0.2: '^8.0.4'
+    tmp@<=0.2.3: ^0.2.4
+
+packageExtensions:
+  # Its index.js imports the Jest plugin, which it declares only as a dev dependency.
+  '@pnpm/eslint-config@1100.0.3':
+    dependencies:
+      eslint-plugin-jest: ^29.17.1
+  # The shell's declarations import micromatch's, which it does not depend on.
+  '@yarnpkg/shell':
+    dependencies:
+      '@types/micromatch': ^4.0.10
+
+registries:
+  https://registry.npmjs.org/:
+    scopes:
+      - '@pnpm'
+
+trustPolicy: no-downgrade
+
+trustPolicyExclude:
+  - '@pnpm/*'
+  - pnpm
+  - rxjs@7.8.2
+  - undici-types@6.21.0
+
+trustPolicyExcludePrune: true
+
+trustPolicyIgnoreAfter: 10080 # 1 week

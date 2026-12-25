@@ -1,0 +1,1 @@
+package(pnpm-deps-restorer) + test(/optional_dependencies|stale_link|hoisted_node_linker|prune|^remove|^add|^update|dedupe|rebuild|deploy|supported_arch|reporter|skipped|install_runtimes/)

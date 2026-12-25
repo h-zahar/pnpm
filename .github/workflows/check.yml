@@ -1,0 +1,97 @@
+name: check
+on:
+  push:
+    branches: [test/removed-count]
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
+defaults:
+  run:
+    shell: bash
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-2025]
+        part: [compare, tests]
+    name: ${{ matrix.part }} ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 170
+    env:
+      AWS_LC_SYS_NO_JITTER_ENTROPY: ${{ matrix.os == 'windows-2025' && '1' || '' }}
+    steps:
+      - if: runner.os == 'Windows'
+        run: git config --system core.longpaths true
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - name: Tools
+        run: |
+          node -v; uname -a
+          node -e "const f='rust-toolchain.toml',fs=require('fs');fs.writeFileSync(f,fs.readFileSync(f,'utf8').replace(/^profile.*$/m,''))"
+          rustup set profile minimal
+          rustup show || rustup toolchain install
+          mkdir -p "$RUNNER_TEMP/p12" "$RUNNER_TEMP/p11"
+          npm i --prefix "$RUNNER_TEMP/p12" pnpm@12.31.0
+          npm i --prefix "$RUNNER_TEMP/p11" pnpm@11.29.1
+          echo "$GITHUB_WORKSPACE/.config/tools/node_modules/.bin" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP/p12/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: Install dependencies
+        run: |
+          unset PNPM_HOME XDG_DATA_HOME
+          pnpm -v
+          pnpm install --frozen-lockfile
+          pnpm --dir .config/tools install --frozen-lockfile --filter ".>just" --filter ".>cargo-nextest"
+
+      - name: Build both
+        if: matrix.part == 'compare'
+        run: |
+          x=$([ "$RUNNER_OS" = Windows ] && echo .exe || true)
+          mkdir -p "$RUNNER_TEMP/bins"
+          cargo build --locked -p pnpm-cli --bin pnpm
+          cp target/debug/pnpm$x "$RUNNER_TEMP/bins/fix$x"
+          git apply -R kit/source.patch
+          git diff --stat
+          cargo build --locked -p pnpm-cli --bin pnpm
+          cp target/debug/pnpm$x "$RUNNER_TEMP/bins/main$x"
+          ! cmp "$RUNNER_TEMP/bins/main$x" "$RUNNER_TEMP/bins/fix$x"
+      - name: Steps against the disk
+        if: matrix.part == 'compare'
+        run: |
+          x=$([ "$RUNNER_OS" = Windows ] && echo .exe || true)
+          t=$(node -p "require('os').tmpdir().replaceAll('\\\\','/')"); r=$(node -p "process.env.RUNNER_TEMP.replaceAll('\\\\','/')")
+          node kit/steps.mjs $t/st-v11.json v11=$r/p11/node_modules/pnpm/bin/pnpm.mjs & a=$!
+          node kit/steps.mjs $t/st-main.json main=$r/bins/main$x & b=$!
+          node kit/steps.mjs $t/st-fix.json fix=$r/bins/fix$x & c=$!
+          wait $a; wait $b; wait $c
+          node kit/steps.mjs --report $t/st-v11.json $t/st-main.json $t/st-fix.json
+      - name: Matrix
+        if: ${{ !cancelled() && matrix.part == 'compare' }}
+        run: |
+          x=$([ "$RUNNER_OS" = Windows ] && echo .exe || true)
+          t=$(node -p "require('os').tmpdir().replaceAll('\\\\','/')"); r=$(node -p "process.env.RUNNER_TEMP.replaceAll('\\\\','/')")
+          node kit/matrix.mjs $r/p11/node_modules/pnpm/bin/pnpm.mjs $t/mx-v11.json & a=$!
+          node kit/matrix.mjs $r/bins/main$x $t/mx-main.json & b=$!
+          node kit/matrix.mjs $r/bins/fix$x $t/mx-fix.json & c=$!
+          wait $a; wait $b; wait $c
+          node kit/compare.mjs $t/mx-main.json $t/mx-fix.json $t/mx-v11.json
+
+      - name: Tests with the change
+        if: matrix.part == 'tests'
+        run: |
+          unset PNPM_HOME XDG_DATA_HOME
+          node pnpm/scripts/run-rust-tests.mjs --locked -p pnpm-cli -p pnpm-deps-restorer --no-fail-fast --retries 1 --status-level fail --final-status-level flaky -E "$(cat kit/filter.txt)"
+      - name: Same tests without the change
+        if: ${{ !cancelled() && matrix.part == 'tests' }}
+        run: |
+          unset PNPM_HOME XDG_DATA_HOME
+          git apply -R kit/source.patch
+          git diff --stat
+          node pnpm/scripts/run-rust-tests.mjs --locked -p pnpm-cli -p pnpm-deps-restorer --no-fail-fast --retries 1 --status-level fail --final-status-level flaky -E "$(cat kit/filter.txt)" || true

@@ -1,0 +1,11 @@
+{
+  "name": "@pnpm-private/test-oracles",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Published packages that Rust tests compare pnpm against",
+  "devDependencies": {
+    "ci-info": "catalog:",
+    "npm-packlist": "catalog:",
+    "pnpm-v11": "npm:pnpm@11.29.0"
+  }
+}

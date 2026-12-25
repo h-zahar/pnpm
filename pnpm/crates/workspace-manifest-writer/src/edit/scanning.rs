@@ -1,0 +1,528 @@
+use std::ops::Range;
+
+use super::entry_scan::last_owned_line;
+use crate::flow;
+
+/// How the value a key path names is written.
+pub(crate) enum Inline {
+    /// A block body on the following lines, or no such key at all. The
+    /// line-oriented splices in this module apply.
+    Block,
+    /// An inline value none of the splices can edit: a multi-line flow
+    /// collection (whose interleaved comments a rebuild would drop), an
+    /// alias, or a scalar where a collection belongs.
+    Unsupported,
+    /// A flow collection written on one line, edited by [`crate::flow`].
+    Flow(flow::Collection),
+}
+
+/// Classify how the mapping at `path` is written.
+pub(super) fn locate_mapping(text: &str, path: &[&str]) -> Inline {
+    locate_inline(text, path, flow::Kind::Mapping)
+}
+
+/// Classify how the sequence at `path` is written.
+pub(super) fn locate_sequence(text: &str, path: &[&str]) -> Inline {
+    locate_inline(text, path, flow::Kind::Sequence)
+}
+
+/// Classify how the value of `path` is written. A flow collection of a kind
+/// other than `expected` is reported as unsupported: no writer here can put
+/// a mapping entry into a sequence, or the reverse.
+fn locate_inline(text: &str, path: &[&str], expected: flow::Kind) -> Inline {
+    let Some(offset) = inline_value_start(text, path) else { return Inline::Block };
+    match flow::parse(text, offset) {
+        Some(collection) if collection.kind() == expected => Inline::Flow(collection),
+        Some(_) | None => Inline::Unsupported,
+    }
+}
+
+/// Whether the value at `path` is an inline shape no writer can edit. A
+/// caller refuses the whole write rather than corrupt it.
+pub(crate) fn has_unsupported_inline_value(text: &str, path: &[&str]) -> bool {
+    document_root_is_inline(text)
+        || (matches!(locate_mapping(text, path), Inline::Unsupported)
+            && matches!(locate_sequence(text, path), Inline::Unsupported))
+}
+
+pub(super) fn unsupported_nested_map(text: &str, path: &[&str]) -> bool {
+    path.len() > 1
+        && (has_unsupported_inline_value(text, &path[..1])
+            || has_unsupported_inline_value(text, path))
+}
+
+/// Whether the document itself is written as a flow collection
+/// (`{ overrides: { foo: 1.0.0 } }`). Its keys are then not top-level lines
+/// at all, so neither the splices here nor a new top-level block can
+/// address them.
+pub(crate) fn document_root_is_inline(text: &str) -> bool {
+    text.lines()
+        .find(|line| structural_indent(line).is_some())
+        .map(strip_yaml_indent)
+        .is_some_and(|line| line.starts_with(['{', '[']))
+}
+
+/// The keys of the mapping at `path`, whether it is written in block or
+/// single-line flow style. Empty for a mapping with no entries, an
+/// unsupported inline value, or an absent key.
+pub(super) fn mapping_keys(text: &str, path: &[&str]) -> Vec<String> {
+    match locate_mapping(text, path) {
+        Inline::Flow(collection) => collection.keys(),
+        Inline::Unsupported => Vec::new(),
+        Inline::Block => locate(text, path)
+            .map(|mapping| {
+                mapping.entries
+                    .into_iter()
+                    .map(|entry| entry.key)
+                    .collect()
+            })
+            .unwrap_or_default(),
+    }
+}
+
+/// Byte offset of the value of the key `path` names, when that value sits
+/// on the key's own line. `None` when the key is absent or its value is a
+/// block body on the lines below.
+fn inline_value_start(text: &str, path: &[&str]) -> Option<usize> {
+    let (key, parent) = path.split_last()?;
+    if parent.is_empty() {
+        let span = top_level_span(text, key)?;
+        return inline_value_on_line(text, span.key_line_start);
+    }
+    if let Some(entry) = locate(text, parent)
+        .and_then(|mapping| {
+            mapping.entries
+                .into_iter()
+                .find(|entry| entry.key == *key)
+        })
+    {
+        return inline_value_on_line(text, entry.line_start);
+    }
+    // The parent has no line entries of its own when it is itself written
+    // inline, and then the key lives among its flow entries.
+    match locate_mapping(text, parent) {
+        Inline::Flow(collection) => collection.value_start(key),
+        Inline::Block | Inline::Unsupported => None,
+    }
+}
+
+/// Byte offset of the value written after the `key:` on the line starting
+/// at `line_start`. `None` when the line carries no value (a bare `key:`,
+/// optionally followed by a comment), which makes it block style.
+pub(super) fn inline_value_on_line(text: &str, line_start: usize) -> Option<usize> {
+    let line_end = text[line_start..]
+        .find('\n')
+        .map(|offset| line_start + offset)
+        .unwrap_or(text.len());
+    let content = &text[line_start..line_end];
+    let indent = content.len() - strip_yaml_indent(content).len();
+    let colon = indent + structural_colon_index(&content[indent..])?;
+    let after = &content[colon + 1..];
+    let value = strip_yaml_indent(after);
+    if value.trim_end_matches('\r').is_empty() || value.starts_with('#') {
+        return None;
+    }
+    Some(line_start + colon + 1 + (after.len() - value.len()))
+}
+
+// Line-oriented scanning of the block-style YAML pnpm writes.
+
+/// A located mapping and its direct child entries.
+pub(super) struct Mapping {
+    /// Byte offset where the mapping's body (its child lines) begins.
+    pub(super) body_start: usize,
+    /// Indentation (in spaces) of the mapping's direct child entries.
+    pub(super) entry_indent: usize,
+    /// Direct child key lines, in document order.
+    pub(super) entries: Vec<EntryPos>,
+}
+
+/// One direct child entry of a mapping.
+pub(super) struct EntryPos {
+    pub(super) key: String,
+    /// Byte offset where this entry's line begins.
+    pub(super) line_start: usize,
+    /// Byte offset just past this entry's line (after its newline).
+    pub(super) line_end: usize,
+    /// Byte offset where this entry's whole sub-block ends (for nested maps).
+    pub(super) block_end: usize,
+    /// Line index range `(key_line + 1)..block_end_line` of this entry's body.
+    pub(super) body_lines: Range<usize>,
+    /// The entry and its leading comments, up to the next key's leading comments.
+    pub(super) removal: Range<usize>,
+}
+
+/// Span of a top-level block keyed by `key`.
+pub(super) struct TopLevelSpan {
+    pub(super) key_line_start: usize,
+    pub(super) block_end: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Line {
+    pub(super) start: usize,
+    pub(super) content_end: usize,
+    /// Byte offset just past the line, including its newline.
+    pub(super) end: usize,
+}
+
+impl Line {
+    pub(super) fn content<'text>(&self, text: &'text str) -> &'text str {
+        &text[self.start..self.content_end]
+    }
+}
+
+pub(super) fn lines(text: &str) -> Vec<Line> {
+    let mut out = Vec::new();
+    let mut offset = 0;
+    for raw in text.split_inclusive('\n') {
+        let content = raw.strip_suffix('\n').unwrap_or(raw);
+        out.push(Line {
+            start: offset,
+            content_end: offset + content.len(),
+            end: offset + raw.len(),
+        });
+        offset += raw.len();
+    }
+    out
+}
+
+/// The whitespace YAML separates tokens with. Other Unicode whitespace, such
+/// as a non-breaking space, is text in a key or a value.
+pub(super) const YAML_WHITESPACE: [char; 2] = [' ', '\t'];
+
+/// `content` without its leading [`YAML_WHITESPACE`].
+pub(super) fn strip_yaml_indent(content: &str) -> &str {
+    content.trim_start_matches(YAML_WHITESPACE)
+}
+
+/// Indentation of a structural line, or `None` for blank and comment lines
+/// (which don't terminate a block and aren't entries).
+pub(super) fn structural_indent(content: &str) -> Option<usize> {
+    let indent = content.len() - strip_yaml_indent(content).len();
+    let rest = &content[indent..];
+    if rest.trim_end_matches('\r').is_empty() || rest.starts_with('#') {
+        return None;
+    }
+    Some(indent)
+}
+
+/// Whether a structural line carries a block-sequence item (`- value`).
+pub(super) fn is_sequence_item_line(content: &str) -> bool {
+    let trimmed = strip_yaml_indent(content);
+    trimmed
+        .strip_prefix('-')
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(' ') || rest.starts_with('\t'))
+}
+
+/// Whether a line starts a top-level mapping key.
+pub(super) fn is_top_level_key(content: &str) -> bool {
+    structural_indent(content) == Some(0)
+        && !is_sequence_item_line(content)
+        && line_key(content).is_some()
+}
+
+/// Whether a structural line terminates a top-level block at column 0.
+///
+/// Any column-0 structural line that is not a block sequence item (`- ...`),
+/// such as a top-level mapping key or a YAML document boundary (`---`, `...`).
+pub(super) fn is_top_level_block_boundary(content: &str) -> bool {
+    structural_indent(content) == Some(0) && !is_sequence_item_line(content)
+}
+
+/// The mapping-key a structural line declares (`key:` or `key: value`), if any.
+///
+/// The key/value delimiter is the first `:` that ends the line or is followed
+/// by whitespace, a `:` inside the value, or inside a key (quoted or not,
+/// e.g. an `allowBuilds` artifact key like `foo@https://example.com/foo.tgz`),
+/// is not the delimiter. Splitting on the first `:` would truncate such keys.
+pub(super) fn line_key(content: &str) -> Option<String> {
+    let trimmed = strip_yaml_indent(content);
+    let delimiter = structural_colon_index(trimmed)?;
+    let key = trimmed[..delimiter].trim_end_matches(YAML_WHITESPACE);
+    if key.is_empty() {
+        return None;
+    }
+    Some(strip_quotes(key))
+}
+
+/// Byte offset of the YAML key/value delimiter in `line`: the first `:`
+/// outside a leading quoted key that ends the line or is followed by
+/// whitespace. A `:` inside a quoted key or a value (e.g. `'a: b'` or
+/// `foo@https://...`) is not the delimiter.
+pub(super) fn structural_colon_index(line: &str) -> Option<usize> {
+    let scan_from = match line.as_bytes().first() {
+        Some(&quote @ (b'"' | b'\'')) => closing_quote(line, quote)? + 1,
+        _ => 0,
+    };
+    let bytes = line.as_bytes();
+    (scan_from..bytes.len()).find(|&idx| {
+        bytes[idx] == b':'
+            && bytes
+                .get(idx + 1)
+                .is_none_or(u8::is_ascii_whitespace)
+    })
+}
+
+/// Byte offset of a value's trailing comment, if it has one.
+///
+/// A `#` opens a comment only when whitespace precedes it and it sits
+/// outside a quoted scalar, so neither a `#` within the value nor one in
+/// a quoted string is mistaken for a comment.
+///
+/// A quote delimits a scalar only when it opens the value: YAML has no
+/// way to start quoting partway through, so `don't` is a plain scalar
+/// holding an apostrophe, not an unterminated quote.
+pub(super) fn comment_start(value: &str) -> Option<usize> {
+    let scan_from = match value.as_bytes().first() {
+        Some(&quote @ (b'"' | b'\'')) => closing_quote(value, quote)? + 1,
+        _ => 0,
+    };
+    let bytes = value.as_bytes();
+    (scan_from..bytes.len()).find(|&idx| {
+        bytes[idx] == b'#' && idx > 0 && bytes[idx - 1].is_ascii_whitespace()
+    })
+}
+
+/// Whether a scalar opening with `'` or `"` closes on the same line (or is
+/// unquoted).
+pub(super) fn closes_on_line(value: &str) -> bool {
+    match value.as_bytes().first() {
+        Some(&quote @ (b'"' | b'\'')) => closing_quote(value, quote).is_some(),
+        _ => true,
+    }
+}
+
+/// Byte offset of the quote closing the scalar `value` opens with.
+/// `None` when it is never closed, which leaves the value unparsable,
+/// the caller then treats the whole of it as the value rather than
+/// guessing where a comment might start.
+///
+/// Escaping differs by quote style: a double-quoted scalar escapes with
+/// `\`, a single-quoted one by doubling the quote.
+fn closing_quote(value: &str, quote: u8) -> Option<usize> {
+    let bytes = value.as_bytes();
+    let mut idx = 1;
+    while idx < bytes.len() {
+        match bytes[idx] {
+            b'\\' if quote == b'"' => idx += 2,
+            byte if byte == quote => {
+                if quote == b'\'' && bytes.get(idx + 1) == Some(&quote) {
+                    idx += 2;
+                } else {
+                    return Some(idx);
+                }
+            }
+            _ => idx += 1,
+        }
+    }
+    None
+}
+
+fn strip_quotes(key: &str) -> String {
+    let bytes = key.as_bytes();
+    if key.len() >= 2
+        && (bytes[0] == b'"' || bytes[0] == b'\'')
+        && bytes[bytes.len() - 1] == bytes[0]
+    {
+        key[1..key.len() - 1].to_string()
+    } else {
+        key.to_string()
+    }
+}
+
+/// Locate the mapping reached by following `path` from the document root.
+pub(super) fn locate(text: &str, path: &[&str]) -> Option<Mapping> {
+    let all = lines(text);
+    locate_in_range(text, &all, 0..all.len(), 0, path)
+}
+
+/// Locate `path` within `all[range.start..range.end]` starting at `base_indent`.
+pub(super) fn locate_in_range(
+    text: &str,
+    all: &[Line],
+    range: Range<usize>,
+    mut base_indent: usize,
+    path: &[&str],
+) -> Option<Mapping> {
+    let mut lo = range.start;
+    let mut hi = range.end;
+    for (depth, segment) in path.iter().enumerate() {
+        let key_idx = (lo..hi).find(|&idx| {
+            let content = all[idx].content(text);
+            structural_indent(content) == Some(base_indent)
+                && line_key(content).as_deref() == Some(*segment)
+        })?;
+        let block_end_idx = block_end(text, all, key_idx, hi, base_indent);
+        let child_indent = child_indent(text, all, key_idx, block_end_idx, base_indent);
+        if depth + 1 == path.len() {
+            return Some(mapping_at(text, all, key_idx, block_end_idx, child_indent));
+        }
+        lo = key_idx + 1;
+        hi = block_end_idx;
+        base_indent = child_indent;
+    }
+    None
+}
+
+pub(super) fn block_end(
+    text: &str,
+    all: &[Line],
+    key_idx: usize,
+    hi: usize,
+    base_indent: usize,
+) -> usize {
+    ((key_idx + 1)..hi)
+        .find(|&idx| {
+            structural_indent(all[idx].content(text)).is_some_and(|indent| indent <= base_indent)
+        })
+        .unwrap_or(hi)
+}
+
+/// The child indent is whatever the block's first structural line
+/// uses, not a hard-coded two spaces, so a manifest written with a
+/// wider indent is still traversed correctly.
+pub(super) fn child_indent(
+    text: &str,
+    all: &[Line],
+    key_idx: usize,
+    block_end_idx: usize,
+    base_indent: usize,
+) -> usize {
+    (key_idx + 1..block_end_idx)
+        .find_map(|idx| structural_indent(all[idx].content(text)))
+        .unwrap_or(base_indent + 2)
+}
+
+pub(super) fn mapping_at(
+    text: &str,
+    all: &[Line],
+    key_idx: usize,
+    block_end_idx: usize,
+    child_indent: usize,
+) -> Mapping {
+    let body_start = all
+        .get(key_idx + 1)
+        .map(|line| line.start)
+        .unwrap_or(all[key_idx].end);
+    let entries = collect_entries(text, all, key_idx + 1, block_end_idx, child_indent);
+    Mapping { body_start, entry_indent: child_indent, entries }
+}
+
+/// Collect the direct child entries (key lines at `entry_indent`) within
+/// `[from, to)`, recording where each entry's own sub-block ends.
+fn collect_entries(
+    text: &str,
+    all: &[Line],
+    from: usize,
+    to: usize,
+    entry_indent: usize,
+) -> Vec<EntryPos> {
+    let mut entries = Vec::new();
+    let mut idx = from;
+    while idx < to {
+        let content = all[idx].content(text);
+        if structural_indent(content) != Some(entry_indent) {
+            idx += 1;
+            continue;
+        }
+        let Some(key) = line_key(content) else {
+            idx += 1;
+            continue;
+        };
+        let block_end_idx = ((idx + 1)..to)
+            .find(|&next| {
+                structural_indent(all[next].content(text))
+                    .is_some_and(|indent| indent <= entry_indent)
+            })
+            .unwrap_or(to);
+        let block_end = all
+            .get(block_end_idx)
+            .map(|line| line.start)
+            .unwrap_or(all[to - 1].end);
+        let last_owned_idx = last_owned_line(text, all, idx, block_end_idx, entry_indent);
+        let removal_start =
+            all[leading_comment_start(text, all, from, idx, |indent| indent == entry_indent)].start;
+        let removal_end = all[last_owned_idx].end;
+        entries.push(EntryPos {
+            key,
+            line_start: all[idx].start,
+            line_end: all[idx].end,
+            block_end,
+            body_lines: (idx + 1)..block_end_idx,
+            removal: removal_start..removal_end,
+        });
+        idx = block_end_idx;
+    }
+    entries
+}
+
+/// The starting offset of a top-level key's line.
+pub(super) fn top_level_span(text: &str, key: &str) -> Option<TopLevelSpan> {
+    let all = lines(text);
+    let key_idx = top_level_key_line(text, &all, key)?;
+    Some(top_level_span_at(text, &all, key_idx))
+}
+
+/// Span of the top-level block starting at `key_idx` in `all`.
+pub(super) fn top_level_span_at(text: &str, all: &[Line], key_idx: usize) -> TopLevelSpan {
+    // A flow collection written across several lines closes at column zero,
+    // which would otherwise read as the next top-level key and leave the
+    // closing bracket behind when the block is replaced or removed.
+    let body_start = inline_value_last_line(text, all, key_idx).unwrap_or(key_idx) + 1;
+    let next_key_idx = (body_start..all.len())
+        .find(|&idx| is_top_level_block_boundary(all[idx].content(text)))
+        .unwrap_or(all.len());
+    let block_end_idx = leading_comment_start(text, all, body_start, next_key_idx, |_| true);
+    let block_end = all
+        .get(block_end_idx)
+        .map(|line| line.start)
+        .unwrap_or_else(|| all.last().map_or(0, |line| line.end));
+    TopLevelSpan { key_line_start: all[key_idx].start, block_end }
+}
+
+/// Index of the line declaring the top-level key `key`.
+pub(super) fn top_level_key_line(text: &str, all: &[Line], key: &str) -> Option<usize> {
+    all.iter()
+        .position(|line| {
+            let content = line.content(text);
+            is_top_level_key(content) && line_key(content).as_deref() == Some(key)
+        })
+}
+
+/// Index of the line where the flow collection written inline on
+/// `key_idx`'s line closes. `None` when that line carries no inline value,
+/// its value is not a flow collection, or the collection never closes.
+fn inline_value_last_line(text: &str, all: &[Line], key_idx: usize) -> Option<usize> {
+    let open = inline_value_on_line(text, all[key_idx].start)?;
+    if !text[open..].starts_with(['{', '[']) {
+        return None;
+    }
+    let close = flow::closing_bracket_across_lines(text, open)?;
+    all.iter()
+        .position(|line| line.start <= close && close < line.end)
+}
+
+/// The first line of the comments directly above `next_key_idx`, down to
+/// `block_start`, that `counts_comment_at` accepts by their indent.
+pub(super) fn leading_comment_start(
+    text: &str,
+    all: &[Line],
+    block_start: usize,
+    next_key_idx: usize,
+    counts_comment_at: impl Fn(usize) -> bool,
+) -> usize {
+    if next_key_idx == all.len() {
+        return next_key_idx;
+    }
+    let mut idx = next_key_idx;
+    while idx > block_start {
+        let content = all[idx - 1].content(text);
+        let trimmed = strip_yaml_indent(content);
+        if !trimmed.starts_with('#') || !counts_comment_at(content.len() - trimmed.len()) {
+            break;
+        }
+        idx -= 1;
+    }
+    idx
+}

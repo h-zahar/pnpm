@@ -1,0 +1,46 @@
+# Keep GitHub Actions up to date with GitHub's Dependabot...
+# https://docs.github.com/en/code-security/dependabot/working-with-dependabot/keeping-your-actions-up-to-date-with-dependabot
+# https://docs.github.com/en/code-security/dependabot/dependabot-version-updates/configuration-options-for-the-dependabot.yml-file#package-ecosystem
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    groups:
+      github-actions:
+        patterns:
+          - "*"  # Group all Actions updates into a single larger pull request
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: "chore(cargo)"
+    # Crates `update.ignoreDeps` in .config/pnpm/catalog.yaml holds back,
+    # which records the reasons.
+    ignore:
+      - dependency-name: creusot-std
+      - dependency-name: serde-saphyr
+        versions: [">= 3"]
+    cooldown:
+      default-days: 7
+  # Refreshes the digests pinned in the `FROM` lines and proposes newer
+  # version tags, such as the next Alpine release, so released images pick up
+  # base-image security updates.
+  - package-ecosystem: docker
+    directories:
+      - /docker
+      - /pnpr/docker
+    groups:
+      docker-base-images:
+        patterns:
+          - "*"
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: "chore(docker)"
+    cooldown:
+      default-days: 7

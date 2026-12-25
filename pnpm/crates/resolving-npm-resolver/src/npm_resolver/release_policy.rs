@@ -1,0 +1,89 @@
+//! Release-age eligibility for registry update hints and recommendations.
+
+use jiff::Timestamp;
+use pnpm_registry::Package;
+use pnpm_resolving_resolver_base::parse_packument_timestamp;
+use pnpm_version_policy::PackageVersionPolicy;
+
+/// The raw `dist-tags.latest` when the active `minimumReleaseAge`
+/// policy would allow installing it, `None` otherwise. The install
+/// summary's `(X is available)` hint must only ever name the actual
+/// latest tag, so an immature latest suppresses the hint instead of
+/// being rewritten to an older mature version. Suppression requires
+/// positive evidence of immaturity: a missing or unparsable
+/// timestamp keeps the raw tag, matching
+/// [`super::detect_min_release_age_violation`], which likewise only flags a
+/// version it can date.
+pub(super) fn latest_allowed_by_policy<'a>(
+    meta: &'a Package,
+    published_by: Option<Timestamp>,
+    published_by_exclude: Option<&PackageVersionPolicy>,
+) -> Option<&'a str> {
+    let latest = meta.dist_tag("latest")?;
+    let Some(cutoff) = published_by else { return Some(latest) };
+    (!known_immature(meta, latest, cutoff, published_by_exclude)).then_some(latest)
+}
+
+/// Whether the policy trusts `version` outright, by excluding the package
+/// wholesale or by naming that exact version.
+fn policy_trusts(
+    meta: &Package,
+    version: &str,
+    published_by_exclude: Option<&PackageVersionPolicy>,
+) -> bool {
+    published_by_exclude.is_some_and(|policy| policy.matches_version(&meta.name, version))
+}
+
+/// Whether the cutoff has positive evidence that `version` is too new.
+///
+/// A version pnpm cannot date is not flagged, matching
+/// [`super::detect_min_release_age_violation`], which likewise only flags a version
+/// it can date. Reporting is what wants this direction: hiding an available
+/// version over metadata pnpm failed to read would be its own wrong answer.
+fn known_immature(
+    meta: &Package,
+    version: &str,
+    cutoff: Timestamp,
+    published_by_exclude: Option<&PackageVersionPolicy>,
+) -> bool {
+    if policy_trusts(meta, version, published_by_exclude) {
+        return false;
+    }
+    matches!(
+        meta.published_at(version).and_then(parse_packument_timestamp),
+        Some(published_at) if published_at > cutoff,
+    )
+}
+
+/// Whether `version` clears the cutoff the way the pick's own filter requires.
+///
+/// The inverse of [`known_immature`]: admission needs positive evidence of
+/// maturity, because `filter_pkg_metadata_by_publish_date` drops every version
+/// it cannot date. Recommending a version wants this direction, so pnpm never
+/// names one the pick would then refuse.
+///
+/// Abbreviated metadata carries no per-version timestamps, and the pick admits
+/// every version there once `modified` proves the whole document predates the
+/// cutoff. This follows it, so a package that resolved from abbreviated
+/// metadata still gets told where to go.
+pub(super) fn installable_under_policy(
+    meta: &Package,
+    version: &str,
+    published_by: Option<Timestamp>,
+    published_by_exclude: Option<&PackageVersionPolicy>,
+) -> bool {
+    let Some(cutoff) = published_by else { return true };
+    if policy_trusts(meta, version, published_by_exclude) {
+        return true;
+    }
+    if meta.time.is_none() {
+        return matches!(
+            meta.modified.as_deref().and_then(parse_packument_timestamp),
+            Some(modified) if modified <= cutoff,
+        );
+    }
+    matches!(
+        meta.published_at(version).and_then(parse_packument_timestamp),
+        Some(published_at) if published_at <= cutoff,
+    )
+}
