@@ -1,6 +1,6 @@
 // Compares the summary of each command with what left the disk. Usage: node steps.mjs <out.json> tag=bin ... | node steps.mjs --report <json> ...
 import { spawnSync } from 'node:child_process'; import fs from 'node:fs'; import path from 'node:path'; import os from 'node:os'
-import { OTHER, OWN, childEnv, cmd } from './host.mjs'
+import { OTHER, OWN, TMP, childEnv, cmd } from './host.mjs'
 const report = process.argv[2] === '--report', out = process.argv[2], bins = report ? [] : process.argv.slice(3).map(a => { const i = a.indexOf('='); return [a.slice(0, i), a.slice(i + 1)] })
 const dirs = d => { try { return fs.readdirSync(d).filter(x => !x.startsWith('.')).flatMap(x => x.startsWith('@') ? fs.readdirSync(path.join(d, x)).map(y => x + '/' + y) : [x]).map(n => [n, path.join(d, n)]) } catch { return [] } }
 function disk (roots) {
@@ -35,16 +35,16 @@ add('global store rollup', { 'package.json': E, 'pnpm-workspace.yaml': 'enableGl
 add('workspace', { 'package.json': E, 'pnpm-workspace.yaml': 'packages: ["a","b"]\n', 'a/package.json': { name: 'a', version: '1.0.0', devDependencies: { vite: '8.4.1' } }, 'b/package.json': { name: 'b', version: '1.0.0', devDependencies: { esbuild: '0.28.1' } } }, [['install', I], ['--filter', 'a', 'add', '-D', 'vite@8.4.2', I], ['--filter', 'b', 'remove', 'esbuild'], ['install', I]], ['.', 'a', 'b'])
 const res = {}
 for (const [tag, bin] of bins) {
-  const env = childEnv(path.join(os.tmpdir(), 'kit-store-' + tag)); res[tag] = []
+  const env = childEnv(path.join(TMP, 'kit-store-' + tag)); res[tag] = []
   for (const c of C) {
-    const d = fs.mkdtempSync(path.join(os.tmpdir(), 'kit-'))
+    const d = fs.mkdtempSync(path.join(TMP, 'kit-'))
     for (const [f, v] of Object.entries(c.files)) { fs.mkdirSync(path.dirname(path.join(d, f)), { recursive: true }); fs.writeFileSync(path.join(d, f), typeof v === 'string' ? v : JSON.stringify(v)) }
     const R = c.roots.map(r => path.join(d, r)); let b = disk(R), bl = direct(R)
     for (const s of c.steps) {
       const x = spawnSync(...cmd(bin, s), { cwd: d, encoding: 'utf8', env, timeout: 240000 })
       const text = (x.stdout + x.stderr).replace(/\r/g, '').replace(/\x1b\[[0-9;]*m/g, ''), a = disk(R), al = direct(R)
       const line = (text.match(/^(?:Packages:|\S+ +\|) +(?:\+\d+ *)?(?:-\d+)?.*$/gm) ?? []).filter(l => /[+-]\d/.test(l) && !/Progress/.test(l)).at(-1) ?? ''
-      res[tag].push({ step: `${c.name}: ${s.filter(z => z !== I).join(' ')}`, printed: +(line.match(/ -(\d+)/)?.[1] ?? 0), disk: [...b].filter(k => !a.has(k)).length, ghosts: [...text.matchAll(/^- (\S+)/gm)].map(m => m[1]).filter(n => !bl.has(n) && n !== 'node' && !(s[0] === 'remove' && s.includes(n))), listed: [...text.matchAll(/^- (.+)$/gm)].map(m => m[1]), exit: x.status, tail: x.status ? text.slice(-400) : undefined })
+      res[tag].push({ step: `${c.name}: ${s.filter(z => z !== I).join(' ')}`, printed: +(line.match(/ -(\d+)/)?.[1] ?? 0), disk: [...b].filter(k => !a.has(k)).length, ghosts: [...text.matchAll(/^- (\S+)/gm)].map(m => m[1]).filter(n => !bl.has(n) && n !== 'node' && !(s[0] === 'remove' && s.includes(n))), listed: [...text.matchAll(/^- (.+)$/gm)].map(m => m[1]), exit: x.status, tail: x.status ? text.slice(0, 300) : undefined })
       b = a; bl = al
     }
     try { fs.rmSync(d, { recursive: true, force: true }) } catch {}

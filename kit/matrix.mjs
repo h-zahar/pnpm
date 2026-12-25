@@ -1,10 +1,10 @@
 // usage: node run.mjs <pnpm-bin> <outfile> [filter]
 import {spawn} from 'node:child_process'; import fs from 'node:fs'; import path from 'node:path'; import os from 'node:os';
-import {OTHER,childEnv,cmd} from './host.mjs';
+import {OTHER,TMP,childEnv,cmd} from './host.mjs';
 const [bin,out,filter]=process.argv.slice(2);
 const tag=path.basename(out,'.json');
-const base=fs.mkdtempSync(path.join(os.tmpdir(),`lab-${tag}-`));
-const store=path.join(os.tmpdir(),`matrix-store-${tag}`);
+const base=fs.mkdtempSync(path.join(TMP,`lab-${tag}-`));
+const store=path.join(TMP,`matrix-store-${tag}`);
 const env=childEnv(store);
 const J=(o)=>JSON.stringify(o,null,2);
 const run=(cwd,args)=>new Promise(r=>{const p=spawn(...cmd(bin,[...args,'--reporter=ndjson']),{cwd,env,timeout:120000,killSignal:'SIGKILL',stdio:['ignore','pipe','pipe']});let s='',e='';p.stdout.on('data',d=>s+=d);p.stderr.on('data',d=>e+=d);p.on('close',c=>{
