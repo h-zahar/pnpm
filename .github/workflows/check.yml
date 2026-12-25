@@ -17,8 +17,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: windows-2025, part: compare }
-          - { os: macos-15, part: tests }
+          - { os: macos-14, part: tests }
+          - { os: macos-26, part: tests }
+          - { os: macos-15-intel, part: tests }
     name: ${{ matrix.part }} ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 170
